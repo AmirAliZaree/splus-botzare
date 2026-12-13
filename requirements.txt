@@ -1,2 +1,1 @@
-requests
-python-dotenv
+PySPlusthon==0.5.7
