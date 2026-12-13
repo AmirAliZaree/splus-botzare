@@ -1,1 +1,2 @@
-PySPlusthon
+requests
+python-dotenv
