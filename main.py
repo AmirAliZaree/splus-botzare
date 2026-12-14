@@ -29,8 +29,10 @@ dp = Dispatcher()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("video-note-bot")
 
-# حالت انتشار مدیر؛ پیش‌فرض: خصوصی
 admin_mode = "private"
+
+# ارسال رسانه
+admin_send_state = {}
 
 
 # ---------- DATABASE ----------
@@ -121,6 +123,7 @@ async def handle_text(message: Message):
     global admin_mode
 
     text = (message.text or "").strip()
+
     sender = (
         getattr(message.from_user, "id", None)
         if message.from_user else None
@@ -131,7 +134,7 @@ async def handle_text(message: Message):
         await message.answer(
             "سلام ! خوش آمدید🫠❤️‍🩹\n"
             ".\n"
-            "‌.\n"
+            ".\n"
             "قدرت گرفته از < @uzerz >"
         )
 
@@ -142,6 +145,38 @@ async def handle_text(message: Message):
 
     # Only main admin
     if sender != ADMIN_ID:
+        return
+
+    # Cancel media sending
+    if text == "/cancel":
+        admin_send_state.pop(sender, None)
+        await message.answer("عملیات لغو شد.")
+        return
+
+    # Start media sending
+    if text == "/sendmedia":
+        admin_send_state[sender] = "waiting_id"
+        await message.answer(
+            "آیدی عددی گیرنده را ارسال کن:"
+        )
+        return
+
+    # Receive destination ID
+    if admin_send_state.get(sender) == "waiting_id":
+        if not text.isdigit() or int(text) <= 0:
+            await message.answer(
+                "لطفاً یک آیدی عددی معتبر بفرست."
+            )
+            return
+
+        target_id = int(text)
+        admin_send_state[sender] = target_id
+
+        await message.answer(
+            f"آیدی گیرنده ثبت شد: {target_id}\n"
+            "حالا عکس یا ویدئو را ارسال کن.\n"
+            "برای لغو: /cancel"
+        )
         return
 
     # Channel publishing mode
@@ -167,17 +202,23 @@ async def handle_text(message: Message):
         parts = text.split()
 
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.answer("فرمت صحیح:\n/adduser 12345678")
+            await message.answer(
+                "فرمت صحیح:\n/adduser 12345678"
+            )
             return
 
         user_id = int(parts[1])
 
         if user_id == ADMIN_ID:
-            await message.answer("مدیر اصلی از قبل دسترسی دارد.")
+            await message.answer(
+                "مدیر اصلی از قبل دسترسی دارد."
+            )
             return
 
         add_user(user_id)
-        await message.answer(f"کاربر {user_id} اضافه شد.")
+        await message.answer(
+            f"کاربر {user_id} اضافه شد."
+        )
         return
 
     # Remove user
@@ -185,19 +226,27 @@ async def handle_text(message: Message):
         parts = text.split()
 
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.answer("فرمت صحیح:\n/removeuser 12345678")
+            await message.answer(
+                "فرمت صحیح:\n/removeuser 12345678"
+            )
             return
 
         user_id = int(parts[1])
 
         if user_id == ADMIN_ID:
-            await message.answer("حذف مدیر اصلی امکان‌پذیر نیست.")
+            await message.answer(
+                "حذف مدیر اصلی امکان‌پذیر نیست."
+            )
             return
 
         if remove_user(user_id):
-            await message.answer(f"دسترسی {user_id} حذف شد.")
+            await message.answer(
+                f"دسترسی {user_id} حذف شد."
+            )
         else:
-            await message.answer("این کاربر در فهرست مجاز نبود.")
+            await message.answer(
+                "این کاربر در فهرست مجاز نبود."
+            )
         return
 
     # List users
@@ -205,15 +254,56 @@ async def handle_text(message: Message):
         users = get_users()
 
         if not users:
-            await message.answer("هنوز کاربری اضافه نشده است.")
+            await message.answer(
+                "هنوز کاربری اضافه نشده است."
+            )
             return
 
         result = "فهرست کاربران مجاز:\n\n"
+
         for index, row in enumerate(users, 1):
             result += f"{index}. {row[0]}\n"
 
         await message.answer(result)
         return
+
+
+# ---------- PHOTO HANDLER ----------
+
+@dp.message(F.photo)
+async def handle_photo(message: Message):
+
+    sender = (
+        getattr(message.from_user, "id", None)
+        if message.from_user else None
+    )
+
+    if sender != ADMIN_ID:
+        return
+
+    target_id = admin_send_state.get(sender)
+
+    if not isinstance(target_id, int):
+        return
+
+    try:
+        await bot.send_photo(
+            chat_id=target_id,
+            photo=message.photo[-1].file_id
+        )
+
+        admin_send_state.pop(sender, None)
+
+        await message.answer(
+            "عکس با موفقیت ارسال شد. ✅"
+        )
+
+    except Exception:
+        logger.exception("Photo sending failed")
+
+        await message.answer(
+            "ارسال عکس ناموفق بود."
+        )
 
 
 # ---------- VIDEO HANDLER ----------
@@ -227,7 +317,38 @@ async def handle_video(message: Message):
         if message.from_user else None
     )
 
-    if sender is None or not is_allowed(sender):
+    if sender is None:
+        return
+
+    # Direct video sending by admin
+    if sender == ADMIN_ID:
+        target_id = admin_send_state.get(sender)
+
+        if isinstance(target_id, int):
+            try:
+                await bot.send_video(
+                    chat_id=target_id,
+                    video=message.video.file_id
+                )
+
+                admin_send_state.pop(sender, None)
+
+                await message.answer(
+                    "ویدئو با موفقیت ارسال شد. ✅"
+                )
+
+            except Exception:
+                logger.exception(
+                    "Direct video sending failed"
+                )
+
+                await message.answer(
+                    "ارسال ویدئو ناموفق بود."
+                )
+
+            return
+
+    if not is_allowed(sender):
         return
 
     if not message.video:
@@ -238,7 +359,9 @@ async def handle_video(message: Message):
         sender == ADMIN_ID and admin_mode == "channel"
     )
 
-    await message.answer("ویدیو دریافت شد؛ در حال تبدیل...")
+    await message.answer(
+        "ویدیو دریافت شد؛ در حال تبدیل..."
+    )
 
     with tempfile.TemporaryDirectory() as temp_dir:
         folder = Path(temp_dir)
@@ -270,6 +393,7 @@ async def handle_video(message: Message):
                 await message.answer(
                     "ویدیو مسیج با موفقیت به کانال ارسال شد."
                 )
+
             else:
                 await bot.send_video_note(
                     chat_id=message.chat.id,
@@ -282,10 +406,16 @@ async def handle_video(message: Message):
                 exc.stderr.decode(errors="ignore")
                 if exc.stderr else "Unknown"
             )
-            await message.answer("تبدیل ویدیو ناموفق بود.")
+
+            await message.answer(
+                "تبدیل ویدیو ناموفق بود."
+            )
 
         except Exception:
-            logger.exception("Video processing failed")
+            logger.exception(
+                "Video processing failed"
+            )
+
             await message.answer(
                 "هنگام پردازش یا ارسال ویدیو خطایی رخ داد."
             )
@@ -296,7 +426,9 @@ async def handle_video(message: Message):
 async def main():
     init_db()
 
-    logger.info("Bot started successfully.")
+    logger.info(
+        "Bot started successfully."
+    )
 
     await dp.start_polling(
         bot,
