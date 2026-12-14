@@ -1,1 +1,2 @@
-PySPlusthon==0.5.7
+aiosplus==0.1.0
+imageio-ffmpeg>=0.5.1
