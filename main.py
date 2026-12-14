@@ -7,6 +7,7 @@ from pathlib import Path
 
 import imageio_ffmpeg
 from aiosplus import Bot, Dispatcher, F
+from aiosplus.filters import CommandStart
 from aiosplus.types import InputFile, Message
 
 TOKEN = os.getenv("BOT_TOKEN")
@@ -50,8 +51,10 @@ def make_video_note(source: Path, destination: Path):
 
 
 # پیام شروع برای تمام کاربران
-@dp.message(F.text == "/start")
+@dp.message(CommandStart())
 async def start_message(message: Message):
+
+    logger.info("Start command received")
 
     await message.answer(
         "سلام ! خوش آمدید🫠❤️‍🩹\n"
@@ -80,7 +83,9 @@ async def handle_video(message: Message):
     if not message.video:
         return
 
-    await message.answer("ویدیو دریافت شد؛ در حال تبدیل...")
+    await message.answer(
+        "ویدیو دریافت شد؛ در حال تبدیل..."
+    )
 
     with tempfile.TemporaryDirectory() as temp_dir:
 
@@ -117,7 +122,9 @@ async def handle_video(message: Message):
                 if exc.stderr else "Unknown"
             )
 
-            await message.answer("تبدیل ویدیو ناموفق بود.")
+            await message.answer(
+                "تبدیل ویدیو ناموفق بود."
+            )
 
         except Exception:
 
