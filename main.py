@@ -10,13 +10,17 @@ import imageio_ffmpeg
 from aiosplus import Bot, Dispatcher, F
 from aiosplus.types import InputFile, Message
 
+# ---------- CONFIG ----------
+
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 71638002
+CHANNEL_ID = "@as14040529"
+
+DB_PATH = os.getenv("DB_PATH", "/app/data/users.db")
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
 
-DB_PATH = os.getenv("DB_PATH", "/app/data/users.db")
 Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
 
 bot = Bot(token=TOKEN)
@@ -24,6 +28,9 @@ dp = Dispatcher()
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("video-note-bot")
+
+# حالت انتشار مدیر؛ پیش‌فرض: خصوصی
+admin_mode = "private"
 
 
 # ---------- DATABASE ----------
@@ -111,6 +118,7 @@ def make_video_note(source: Path, destination: Path):
 
 @dp.message(F.text)
 async def handle_text(message: Message):
+    global admin_mode
 
     text = (message.text or "").strip()
     sender = (
@@ -118,7 +126,7 @@ async def handle_text(message: Message):
         if message.from_user else None
     )
 
-    # Welcome message for everyone
+    # Start
     if text == "/start":
         await message.answer(
             "سلام ! خوش آمدید🫠❤️‍🩹\n"
@@ -132,17 +140,34 @@ async def handle_text(message: Message):
         )
         return
 
-    # Only main admin can manage users
+    # Only main admin
     if sender != ADMIN_ID:
         return
 
+    # Channel publishing mode
+    if text == "/channel":
+        admin_mode = "channel"
+        await message.answer(
+            "حالت انتشار کانال فعال شد.\n"
+            "ویدیوی بعدی در کانال منتشر می‌شود."
+        )
+        return
+
+    # Private conversion mode
+    if text == "/private":
+        admin_mode = "private"
+        await message.answer(
+            "حالت تبدیل شخصی فعال شد.\n"
+            "خروجی ویدیو در چت خصوصی ارسال می‌شود."
+        )
+        return
+
+    # Add user
     if text.startswith("/adduser"):
         parts = text.split()
 
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.answer(
-                "فرمت صحیح:\n/adduser 12345678"
-            )
+            await message.answer("فرمت صحیح:\n/adduser 12345678")
             return
 
         user_id = int(parts[1])
@@ -152,49 +177,38 @@ async def handle_text(message: Message):
             return
 
         add_user(user_id)
-        await message.answer(
-            f"کاربر {user_id} با موفقیت اضافه شد."
-        )
+        await message.answer(f"کاربر {user_id} اضافه شد.")
         return
 
+    # Remove user
     if text.startswith("/removeuser"):
         parts = text.split()
 
         if len(parts) != 2 or not parts[1].isdigit():
-            await message.answer(
-                "فرمت صحیح:\n/removeuser 12345678"
-            )
+            await message.answer("فرمت صحیح:\n/removeuser 12345678")
             return
 
         user_id = int(parts[1])
 
         if user_id == ADMIN_ID:
-            await message.answer(
-                "امکان حذف دسترسی مدیر اصلی وجود ندارد."
-            )
+            await message.answer("حذف مدیر اصلی امکان‌پذیر نیست.")
             return
 
         if remove_user(user_id):
-            await message.answer(
-                f"دسترسی کاربر {user_id} حذف شد."
-            )
+            await message.answer(f"دسترسی {user_id} حذف شد.")
         else:
-            await message.answer(
-                "این کاربر در فهرست کاربران مجاز نبود."
-            )
+            await message.answer("این کاربر در فهرست مجاز نبود.")
         return
 
+    # List users
     if text == "/users":
         users = get_users()
 
         if not users:
-            await message.answer(
-                "هنوز هیچ کاربری اضافه نشده است."
-            )
+            await message.answer("هنوز کاربری اضافه نشده است.")
             return
 
         result = "فهرست کاربران مجاز:\n\n"
-
         for index, row in enumerate(users, 1):
             result += f"{index}. {row[0]}\n"
 
@@ -206,6 +220,7 @@ async def handle_text(message: Message):
 
 @dp.message(F.video)
 async def handle_video(message: Message):
+    global admin_mode
 
     sender = (
         getattr(message.from_user, "id", None)
@@ -218,12 +233,14 @@ async def handle_video(message: Message):
     if not message.video:
         return
 
-    await message.answer(
-        "ویدیو دریافت شد؛ در حال تبدیل..."
+    # Determine destination
+    publish_to_channel = (
+        sender == ADMIN_ID and admin_mode == "channel"
     )
 
-    with tempfile.TemporaryDirectory() as temp_dir:
+    await message.answer("ویدیو دریافت شد؛ در حال تبدیل...")
 
+    with tempfile.TemporaryDirectory() as temp_dir:
         folder = Path(temp_dir)
         input_path = folder / "input.mp4"
         output_path = folder / "video_note.mp4"
@@ -244,10 +261,20 @@ async def handle_video(message: Message):
                 output_path
             )
 
-            await bot.send_video_note(
-                chat_id=message.chat.id,
-                video_note=InputFile(output_path)
-            )
+            if publish_to_channel:
+                await bot.send_video_note(
+                    chat_id=CHANNEL_ID,
+                    video_note=InputFile(output_path)
+                )
+
+                await message.answer(
+                    "ویدیو مسیج با موفقیت به کانال ارسال شد."
+                )
+            else:
+                await bot.send_video_note(
+                    chat_id=message.chat.id,
+                    video_note=InputFile(output_path)
+                )
 
         except subprocess.CalledProcessError as exc:
             logger.error(
@@ -255,16 +282,12 @@ async def handle_video(message: Message):
                 exc.stderr.decode(errors="ignore")
                 if exc.stderr else "Unknown"
             )
-
-            await message.answer(
-                "تبدیل ویدیو ناموفق بود."
-            )
+            await message.answer("تبدیل ویدیو ناموفق بود.")
 
         except Exception:
             logger.exception("Video processing failed")
-
             await message.answer(
-                "هنگام پردازش ویدیو خطایی رخ داد."
+                "هنگام پردازش یا ارسال ویدیو خطایی رخ داد."
             )
 
 
