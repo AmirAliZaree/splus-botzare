@@ -49,12 +49,15 @@ def make_video_note(source: Path, destination: Path):
     )
 
 
+
 @dp.message(F.text == "/start")
 async def start_message(message: Message):
-    await message.answer(
-        "سلام ! خوش آمدید ؛ قدرت گرفته از < @uzerz >"
-    )
-
+    await message.answer(
+        "سلام ! خوش آمدید🫠❤️‍🩹\n"
+        ".\n"
+        "‌.\n"
+        "قدرت گرفته از < @uzerz >"
+    )
 
 @dp.message(F.video)
 async def handle_video(message: Message):
