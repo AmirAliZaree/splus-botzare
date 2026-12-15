@@ -15,7 +15,6 @@ from aiosplus.types import InputFile, Message
 TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 71638002
 CHANNEL_ID = "@as14040529"
-
 DB_PATH = os.getenv("DB_PATH", "/app/data/users.db")
 
 if not TOKEN:
@@ -27,14 +26,11 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("video-note-bot")
+logger = logging.getLogger("soroush-bot")
 
 admin_mode = "private"
 
-# ارسال مستقیم رسانه
 admin_send_state = {}
-
-# ساخت پیام ترکیبی
 mix_state = {}
 
 
@@ -53,7 +49,7 @@ def init_db():
 def add_user(user_id):
     with sqlite3.connect(DB_PATH) as db:
         db.execute(
-            "INSERT OR IGNORE INTO allowed_users (user_id) VALUES (?)",
+            "INSERT OR IGNORE INTO allowed_users VALUES (?)",
             (user_id,)
         )
         db.commit()
@@ -119,6 +115,57 @@ def make_video_note(source: Path, destination: Path):
     )
 
 
+# ---------- MIX SENDER ----------
+
+async def send_mix(message, sender, audio_id):
+    state = mix_state.get(sender)
+
+    if not state:
+        return
+
+    target = state["target"]
+
+    try:
+        await message.answer(
+            "🎵 موزیک دریافت شد.\n"
+            "در حال ارسال پیام ترکیبی..."
+        )
+
+        # Send music with caption
+        await bot.send_audio(
+            chat_id=target,
+            audio=audio_id,
+            caption=state.get("caption", "")
+        )
+
+        # Send image or sticker
+        if state["media_type"] == "photo":
+            await bot.send_photo(
+                chat_id=target,
+                photo=state["photo"]
+            )
+
+        elif state["media_type"] == "sticker":
+            await bot.send_sticker(
+                chat_id=target,
+                sticker=state["photo"]
+            )
+
+        mix_state.pop(sender, None)
+
+        await message.answer(
+            "موزیک و تصویر با موفقیت ارسال شدند. ✅"
+        )
+
+    except Exception:
+        logger.exception("Mix sending failed")
+
+        await message.answer(
+            "خطا در ارسال رسانه‌ها رخ داد.\n"
+            "وضعیت عملیات حفظ شده است؛ دوباره تلاش کن یا /cancel بزن."
+        )
+
+
 # ---------- TEXT COMMANDS ----------
 
 @dp.message(F.text)
@@ -137,6 +184,7 @@ async def handle_text(message: Message):
             "سلام! خوش آمدید 🫠❤️‍🩹\n"
             "قدرت گرفته از < @uzerz >"
         )
+
         await message.answer(
             "برای استفاده از ربات به سازنده ربات پیام دهید."
         )
@@ -145,14 +193,15 @@ async def handle_text(message: Message):
     if sender != ADMIN_ID:
         return
 
-    # لغو عملیات
+    # Cancel
     if text == "/cancel":
         admin_send_state.pop(sender, None)
         mix_state.pop(sender, None)
+
         await message.answer("عملیات لغو شد.")
         return
 
-    # شروع ترکیب عکس و موزیک
+    # Start mix
     if text == "/mix":
         admin_send_state.pop(sender, None)
 
@@ -169,12 +218,14 @@ async def handle_text(message: Message):
 
         await message.answer(
             "🎵 ساخت پیام ترکیبی فعال شد.\n\n"
-            "مرحله ۱: عکس یا استیکر را ارسال کن.\n"
+            "مرحله ۱: عکس یا استیکر را بفرست.\n"
+            "مرحله ۲: متن دلخواه را بفرست.\n"
+            "مرحله ۳: فایل MP3 را ارسال کن.\n\n"
             "برای لغو: /cancel"
         )
         return
 
-    # شروع ارسال مستقیم رسانه
+    # Direct media sending
     if text == "/sendmedia":
         mix_state.pop(sender, None)
         admin_send_state[sender] = "waiting_id"
@@ -184,26 +235,7 @@ async def handle_text(message: Message):
         )
         return
 
-    # تغییر حالت انتشار
-    if text == "/channel":
-        admin_mode = "channel"
-
-        await message.answer(
-            "حالت انتشار کانال فعال شد.\n"
-            "خروجی‌های بعدی در کانال منتشر می‌شوند."
-        )
-        return
-
-    if text == "/private":
-        admin_mode = "private"
-
-        await message.answer(
-            "حالت خصوصی فعال شد.\n"
-            "خروجی‌ها در چت خصوصی ارسال می‌شوند."
-        )
-        return
-
-    # دریافت آیدی گیرنده
+    # Receive destination ID
     if admin_send_state.get(sender) == "waiting_id":
 
         if not text.isdigit() or int(text) <= 0:
@@ -217,26 +249,42 @@ async def handle_text(message: Message):
 
         await message.answer(
             f"آیدی گیرنده ثبت شد: {target_id}\n"
-            "حالا عکس یا ویدئو را ارسال کن.\n"
-            "لغو: /cancel"
+            "حالا عکس یا ویدئو را ارسال کن."
         )
         return
 
-    # دریافت متن پیام ترکیبی
+    # Mix caption
     state = mix_state.get(sender)
 
     if state and state.get("step") == "caption":
-
         state["caption"] = text
         state["step"] = "audio"
 
         await message.answer(
-            "متن دریافت شد ✅\n\n"
-            "مرحله ۳: حالا فایل موزیک را به‌صورت Audio بفرست."
+            "متن دریافت شد ✅\n"
+            "حالا فایل MP3 را به‌صورت Audio یا Document بفرست."
         )
         return
 
-    # افزودن کاربر
+    # Channel mode
+    if text == "/channel":
+        admin_mode = "channel"
+
+        await message.answer(
+            "حالت انتشار کانال فعال شد."
+        )
+        return
+
+    # Private mode
+    if text == "/private":
+        admin_mode = "private"
+
+        await message.answer(
+            "حالت خصوصی فعال شد."
+        )
+        return
+
+    # Add user
     if text.startswith("/adduser"):
         parts = text.split()
 
@@ -261,7 +309,7 @@ async def handle_text(message: Message):
         )
         return
 
-    # حذف کاربر
+    # Remove user
     if text.startswith("/removeuser"):
         parts = text.split()
 
@@ -289,7 +337,7 @@ async def handle_text(message: Message):
             )
         return
 
-    # فهرست کاربران
+    # Users list
     if text == "/users":
         users = get_users()
 
@@ -321,22 +369,19 @@ async def handle_photo(message: Message):
     if sender != ADMIN_ID:
         return
 
-    # عکس برای پیام ترکیبی
     state = mix_state.get(sender)
 
     if state and state.get("step") == "photo":
-
         state["photo"] = message.photo[-1].file_id
         state["media_type"] = "photo"
         state["step"] = "caption"
 
         await message.answer(
             "عکس دریافت شد ✅\n"
-            "مرحله ۲: متن دلخواهت را بفرست."
+            "حالا متن دلخواهت را بفرست."
         )
         return
 
-    # ارسال مستقیم عکس
     target_id = admin_send_state.get(sender)
 
     if not isinstance(target_id, int):
@@ -386,11 +431,11 @@ async def handle_sticker(message: Message):
 
     await message.answer(
         "استیکر دریافت شد ✅\n"
-        "مرحله ۲: متن دلخواهت را بفرست."
+        "حالا متن دلخواهت را بفرست."
     )
 
 
-# ---------- AUDIO / MIX HANDLER ----------
+# ---------- AUDIO HANDLER ----------
 
 @dp.message(F.audio)
 async def handle_audio(message: Message):
@@ -408,49 +453,45 @@ async def handle_audio(message: Message):
     if not state or state.get("step") != "audio":
         return
 
-    target = state["target"]
+    await send_mix(
+        message,
+        sender,
+        message.audio.file_id
+    )
 
-    try:
+
+# ---------- DOCUMENT HANDLER ----------
+
+@dp.message(F.document)
+async def handle_document(message: Message):
+
+    sender = (
+        getattr(message.from_user, "id", None)
+        if message.from_user else None
+    )
+
+    if sender != ADMIN_ID:
+        return
+
+    state = mix_state.get(sender)
+
+    if not state or state.get("step") != "audio":
+        return
+
+    document = message.document
+    filename = (document.file_name or "").lower()
+
+    if not filename.endswith(".mp3"):
         await message.answer(
-            "موزیک دریافت شد 🎵\n"
-            "در حال ارسال پیام ترکیبی..."
+            "لطفاً فایل با پسوند MP3 ارسال کن."
         )
+        return
 
-        # ابتدا موزیک همراه متن
-        await bot.send_audio(
-            chat_id=target,
-            audio=message.audio.file_id,
-            caption=state.get("caption", "")
-        )
-
-        # سپس عکس یا استیکر
-        if state["media_type"] == "photo":
-
-            await bot.send_photo(
-                chat_id=target,
-                photo=state["photo"]
-            )
-
-        elif state["media_type"] == "sticker":
-
-            await bot.send_sticker(
-                chat_id=target,
-                sticker=state["photo"]
-            )
-
-        mix_state.pop(sender, None)
-
-        await message.answer(
-            "ارسال موزیک و تصویر با موفقیت انجام شد. ✅"
-        )
-
-    except Exception:
-        logger.exception("Mix sending failed")
-
-        await message.answer(
-            "خطا در ارسال رسانه‌ها رخ داد.\n"
-            "برای تلاش مجدد یا لغو از /cancel استفاده کن."
-        )
+    await send_mix(
+        message,
+        sender,
+        document.file_id
+    )
 
 
 # ---------- VIDEO HANDLER ----------
@@ -467,7 +508,7 @@ async def handle_video(message: Message):
     if sender is None:
         return
 
-    # ارسال مستقیم ویدئو توسط مدیر
+    # Direct video sending by admin
     if sender == ADMIN_ID:
 
         target_id = admin_send_state.get(sender)
@@ -533,7 +574,6 @@ async def handle_video(message: Message):
             )
 
             if publish_to_channel:
-
                 await bot.send_video_note(
                     chat_id=CHANNEL_ID,
                     video_note=InputFile(output_path)
@@ -542,16 +582,13 @@ async def handle_video(message: Message):
                 await message.answer(
                     "ویدئومسیج با موفقیت به کانال ارسال شد."
                 )
-
             else:
-
                 await bot.send_video_note(
                     chat_id=message.chat.id,
                     video_note=InputFile(output_path)
                 )
 
         except subprocess.CalledProcessError as exc:
-
             logger.error(
                 "FFmpeg error: %s",
                 exc.stderr.decode(errors="ignore")
@@ -563,7 +600,6 @@ async def handle_video(message: Message):
             )
 
         except Exception:
-
             logger.exception(
                 "Video processing failed"
             )
@@ -578,9 +614,7 @@ async def handle_video(message: Message):
 async def main():
     init_db()
 
-    logger.info(
-        "Bot started successfully."
-    )
+    logger.info("Bot started successfully.")
 
     await dp.start_polling(
         bot,
