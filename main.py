@@ -1,14 +1,19 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
+
 from pathlib import Path
+from urllib.parse import urlparse
 
 import imageio_ffmpeg
 from aiosplus import Bot, Dispatcher, F
 from aiosplus.types import InputFile, Message
+
 
 # ---------- CONFIG ----------
 
@@ -16,6 +21,8 @@ TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = 71638002
 CHANNEL_ID = "@as14040529"
 DB_PATH = os.getenv("DB_PATH", "/app/data/users.db")
+
+MAX_INSTAGRAM_MB = 50
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
@@ -115,6 +122,132 @@ def make_video_note(source: Path, destination: Path):
     )
 
 
+# ---------- INSTAGRAM DOWNLOADER ----------
+
+def is_instagram_video_url(text):
+    match = re.search(
+        r"https?://(?:www\.)?instagram\.com/[^\s]+",
+        text
+    )
+
+    if not match:
+        return None
+
+    url = match.group(0).rstrip(".,!?)،")
+
+    parsed = urlparse(url)
+
+    if parsed.hostname not in (
+        "instagram.com",
+        "www.instagram.com"
+    ):
+        return None
+
+    if not re.match(
+        r"^/(p|reel|reels|tv)/[^/?#]+",
+        parsed.path
+    ):
+        return None
+
+    return url
+
+
+def download_instagram_video(url, folder):
+
+    output_template = str(folder / "video.%(ext)s")
+
+    command = [
+        sys.executable,
+        "-m", "yt_dlp",
+        "--no-playlist",
+        "--no-warnings",
+        "--no-progress",
+        "--socket-timeout", "20",
+        "--retries", "1",
+        "--max-filesize", f"{MAX_INSTAGRAM_MB}M",
+        "-f", "best[ext=mp4]/best",
+        "--merge-output-format", "mp4",
+        "-o", output_template,
+        url
+    ]
+
+    subprocess.run(
+        command,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        timeout=180
+    )
+
+    files = [
+        p for p in folder.glob("video.*")
+        if p.is_file()
+        and p.suffix.lower() in (
+            ".mp4", ".mkv", ".webm", ".mov"
+        )
+    ]
+
+    if not files:
+        raise FileNotFoundError("Video file not found")
+
+    video = max(files, key=lambda p: p.stat().st_size)
+
+    if video.stat().st_size > MAX_INSTAGRAM_MB * 1024 * 1024:
+        raise ValueError("Video is too large")
+
+    return video
+
+
+async def handle_instagram_download(message, url):
+
+    status = await message.answer(
+        "📥 لینک اینستاگرام دریافت شد.\n"
+        "در حال دریافت ویدیو، لطفاً صبر کنید..."
+    )
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            folder = Path(temp_dir)
+
+            video_path = await asyncio.to_thread(
+                download_instagram_video,
+                url,
+                folder
+            )
+
+            await bot.send_video(
+                chat_id=message.chat.id,
+                video=InputFile(video_path),
+                caption="دانلود ویدیو با موفقیت انجام شد. ✅"
+            )
+
+    except subprocess.TimeoutExpired:
+        await message.answer(
+            "⏳ زمان دانلود تمام شد. دوباره تلاش کن."
+        )
+
+    except subprocess.CalledProcessError:
+        logger.exception("Instagram download failed")
+
+        await message.answer(
+            "دانلود ناموفق بود.\n"
+            "ممکن است پست خصوصی باشد یا دسترسی محدود شده باشد."
+        )
+
+    except ValueError:
+        await message.answer(
+            "حجم ویدیو بیشتر از محدودیت مجاز ربات است."
+        )
+
+    except Exception:
+        logger.exception("Instagram processing error")
+
+        await message.answer(
+            "خطا در دریافت یا ارسال ویدیو رخ داد."
+        )
+
+
 # ---------- MIX SENDER ----------
 
 async def send_mix(message, sender, audio_id):
@@ -131,14 +264,12 @@ async def send_mix(message, sender, audio_id):
             "در حال ارسال پیام ترکیبی..."
         )
 
-        # Send music with caption
         await bot.send_audio(
             chat_id=target,
             audio=audio_id,
             caption=state.get("caption", "")
         )
 
-        # Send image or sticker
         if state["media_type"] == "photo":
             await bot.send_photo(
                 chat_id=target,
@@ -189,6 +320,23 @@ async def handle_text(message: Message):
             "برای استفاده از ربات به سازنده ربات پیام دهید."
         )
         return
+
+    # Instagram downloader
+    if sender is not None:
+        instagram_url = is_instagram_video_url(text)
+
+        if instagram_url:
+            if not is_allowed(sender):
+                await message.answer(
+                    "شما اجازه استفاده از این قابلیت را ندارید."
+                )
+                return
+
+            await handle_instagram_download(
+                message,
+                instagram_url
+            )
+            return
 
     if sender != ADMIN_ID:
         return
