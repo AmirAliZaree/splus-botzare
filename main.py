@@ -313,7 +313,7 @@ async def handle_text(message: Message):
     if text == "/start":
         await message.answer(
             "سلام! خوش آمدید 🫠❤️‍🩹\n"
-            "قدرت گرفته از < @uzerz >"
+            "قدرت گرفته از < @SaviLone_coder >"
         )
 
         await message.answer(
