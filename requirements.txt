@@ -1,4 +1,4 @@
+
 aiosplus
-spluslib==2.1.0
 imageio-ffmpeg
 yt-dlp
