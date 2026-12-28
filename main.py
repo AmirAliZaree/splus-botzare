@@ -5,6 +5,7 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import hmac
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,18 +19,24 @@ from aiosplus.utils import InlineKeyboardBuilder
 # ============ CONFIG ============
 
 TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
-ADMIN_ID = 71638002
+ADMIN_ID = int(os.getenv("ADMIN_ID", "71638002"))
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+
 SUPPORT_USERNAME = "@SaviLone_coder"
 
 DB_PATH = "users.db"
 MAX_SIZE = 45 * 1024 * 1024
-
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 logging.basicConfig(level=logging.INFO)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
+
+# وضعیت ورود مدیر و عملیات پنل
+admin_states = {}
+authenticated_admins = set()
+pending_broadcast = {}
 
 
 # ============ DATABASE ============
@@ -40,18 +47,38 @@ def init_db():
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 downloads INTEGER DEFAULT 0,
-                conversions INTEGER DEFAULT 0
+                conversions INTEGER DEFAULT 0,
+                first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+                last_seen TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        columns = {
+            row[1] for row in
+            db.execute("PRAGMA table_info(users)").fetchall()
+        }
+
+        if "first_seen" not in columns:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN first_seen TEXT"
+            )
+
+        if "last_seen" not in columns:
+            db.execute(
+                "ALTER TABLE users ADD COLUMN last_seen TEXT"
+            )
+
         db.commit()
 
 
 def add_user(user_id):
     with sqlite3.connect(DB_PATH) as db:
-        db.execute(
-            "INSERT OR IGNORE INTO users(user_id) VALUES(?)",
-            (user_id,)
-        )
+        db.execute("""
+            INSERT INTO users(user_id)
+            VALUES(?)
+            ON CONFLICT(user_id)
+            DO UPDATE SET last_seen=CURRENT_TIMESTAMP
+        """, (user_id,))
         db.commit()
 
 
@@ -67,9 +94,39 @@ def update_count(user_id, column):
         db.commit()
 
 
-# ============ KEYBOARD ============
+def get_stats():
+    with sqlite3.connect(DB_PATH) as db:
+        users = db.execute(
+            "SELECT COUNT(*) FROM users"
+        ).fetchone()[0]
 
-def main_keyboard():
+        downloads = db.execute(
+            "SELECT SUM(downloads) FROM users"
+        ).fetchone()[0] or 0
+
+        conversions = db.execute(
+            "SELECT SUM(conversions) FROM users"
+        ).fetchone()[0] or 0
+
+        active = db.execute("""
+            SELECT COUNT(*) FROM users
+            WHERE last_seen >= datetime('now', '-30 days')
+        """).fetchone()[0]
+
+    return users, downloads, conversions, active
+
+
+def get_all_users():
+    with sqlite3.connect(DB_PATH) as db:
+        return [
+            row[0] for row in
+            db.execute("SELECT user_id FROM users").fetchall()
+        ]
+
+
+# ============ KEYBOARDS ============
+
+def main_keyboard(user_id):
     kb = InlineKeyboardBuilder()
 
     kb.button(
@@ -83,7 +140,7 @@ def main_keyboard():
     )
 
     kb.button(
-        text="📞 پشتیبانی و سازنده ربات",
+        text="📞 پشتیبانی و سازنده",
         callback_data="support"
     )
 
@@ -92,8 +149,52 @@ def main_keyboard():
         callback_data="help"
     )
 
-    kb.adjust(1)
+    if user_id == ADMIN_ID:
+        kb.button(
+            text="🔐 پنل مدیریت",
+            callback_data="admin:open"
+        )
 
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def admin_keyboard():
+    kb = InlineKeyboardBuilder()
+
+    kb.button(
+        text="📊 آمار کاربران",
+        callback_data="admin:stats"
+    )
+
+    kb.button(
+        text="📢 پیام همگانی",
+        callback_data="admin:broadcast"
+    )
+
+    kb.button(
+        text="🚪 خروج از پنل",
+        callback_data="admin:logout"
+    )
+
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def confirm_keyboard():
+    kb = InlineKeyboardBuilder()
+
+    kb.button(
+        text="✅ تأیید ارسال",
+        callback_data="broadcast:yes"
+    )
+
+    kb.button(
+        text="❌ لغو",
+        callback_data="broadcast:no"
+    )
+
+    kb.adjust(2)
     return kb.as_markup()
 
 
@@ -104,13 +205,13 @@ WELCOME = """
 
 سلام دوست عزیز 👋
 
-با این ربات می‌توانی:
+امکانات ربات:
 
-📥 ویدیوهای عمومی و قابل‌دسترسی اینستاگرام را دریافت کنی.
+📥 دانلود ویدیوهای عمومی اینستاگرام
 
-🎥 فیلم‌های خودت را به ویدیو مسیج گرد تبدیل کنی.
+🎥 تبدیل فیلم به ویدیو مسیج گرد
 
-📞 با پشتیبانی و سازنده ربات ارتباط بگیری.
+📞 ارتباط با پشتیبانی
 
 👇 یکی از گزینه‌های زیر را انتخاب کن.
 """
@@ -120,21 +221,23 @@ WELCOME = """
 
 @dp.message(CommandStart())
 async def start(message: Message):
-    add_user(message.from_user.id)
+    user_id = message.from_user.id
+
+    add_user(user_id)
 
     await message.answer(
         WELCOME,
-        reply_markup=main_keyboard()
+        reply_markup=main_keyboard(user_id)
     )
 
 
-# ============ CALLBACKS ============
+# ============ USER BUTTONS ============
 
 @dp.callback_query(F.data == "instagram")
 async def instagram_button(callback):
     await callback.answer()
     await callback.message.answer(
-        "📥 لطفاً لینک پست یا ریلز عمومی اینستاگرام را ارسال کن."
+        "📥 لینک پست یا ریلز عمومی اینستاگرام را ارسال کن."
     )
 
 
@@ -142,8 +245,7 @@ async def instagram_button(callback):
 async def convert_button(callback):
     await callback.answer()
     await callback.message.answer(
-        "🎥 لطفاً فیلم موردنظرت را ارسال کن.\n\n"
-        "🔊 صدای فیلم نیز در صورت وجود حفظ خواهد شد."
+        "🎥 فیلم خودت را ارسال کن.\n"
     )
 
 
@@ -153,9 +255,7 @@ async def support_button(callback):
 
     await callback.message.answer(
         "📞 پشتیبانی و سازنده ربات\n\n"
-        "برای ارتباط با ما از آیدی زیر استفاده کن:\n\n"
-        f"{SUPPORT_USERNAME}\n\n"
-        "❤️ ممنون از همراهی شما"
+        f"آیدی پشتیبانی:\n{SUPPORT_USERNAME}"
     )
 
 
@@ -165,12 +265,255 @@ async def help_button(callback):
 
     await callback.message.answer(
         "📚 راهنمای ربات\n\n"
-        "📥 دانلود اینستاگرام:\n"
-        "لینک پست یا ریلز عمومی را ارسال کن.\n\n"
-        "🎥 تبدیل ویدیو:\n"
-        "یک فیلم برای ربات بفرست تا به ویدیو مسیج تبدیل شود.\n\n"
-        "📞 پشتیبانی:\n"
-        "از گزینه پشتیبانی استفاده کن."
+        "📥 لینک پست یا ریلز عمومی را بفرست.\n\n"
+        "🎥 برای تبدیل، فیلم خودت را ارسال کن.\n\n"
+        "📞 برای ارتباط با پشتیبانی از منو استفاده کن."
+    )
+
+
+# ============ ADMIN SECURITY ============
+
+def is_admin(user_id):
+    return user_id == ADMIN_ID
+
+
+async def show_admin_panel(message):
+    await message.answer(
+        "🔐 <b>پنل مدیریت ربات</b>\n\n"
+        "خوش آمدید مدیر عزیز!\n"
+        "لطفاً یکی از امکانات زیر را انتخاب کنید.",
+        reply_markup=admin_keyboard()
+    )
+
+
+@dp.message(Command("admin"))
+async def admin_command(message):
+    user_id = message.from_user.id
+
+    if not is_admin(user_id):
+        return
+
+    if user_id in authenticated_admins:
+        await show_admin_panel(message)
+        return
+
+    admin_states[user_id] = "password"
+
+    await message.answer(
+        "🔒 لطفاً رمز اختصاصی پنل مدیریت را وارد کنید:"
+    )
+
+
+@dp.callback_query(F.data == "admin:open")
+async def admin_open(callback):
+    user_id = callback.from_user.id
+
+    if not is_admin(user_id):
+        await callback.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return
+
+    await callback.answer()
+
+    if user_id in authenticated_admins:
+        await show_admin_panel(callback.message)
+    else:
+        admin_states[user_id] = "password"
+
+        await callback.message.answer(
+            "🔒 لطفاً رمز اختصاصی پنل مدیریت را وارد کنید:"
+        )
+
+
+@dp.callback_query(F.data.startswith("admin:"))
+async def admin_actions(callback):
+    user_id = callback.from_user.id
+
+    if not is_admin(user_id):
+        await callback.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return
+
+    if user_id not in authenticated_admins:
+        await callback.answer(
+            "ابتدا وارد پنل مدیریت شوید.",
+            show_alert=True
+        )
+        return
+
+    data = callback.data
+    await callback.answer()
+
+    if data == "admin:stats":
+        users, downloads, conversions, active = get_stats()
+
+        await callback.message.answer(
+            "📊 <b>آمار کامل ربات</b>\n\n"
+            f"👥 کل کاربران: {users}\n"
+            f"🟢 کاربران فعال در ۳۰ روز اخیر: {active}\n\n"
+            f"📥 مجموع دانلودها: {downloads}\n"
+            f"🎥 مجموع تبدیل‌ها: {conversions}\n\n"
+            "🔐 مخصوص مدیریت"
+        )
+
+    elif data == "admin:broadcast":
+        admin_states[user_id] = "broadcast"
+
+        await callback.message.answer(
+            "📢 <b>ارسال پیام همگانی</b>\n\n"
+            "پیامی را که می‌خواهی برای کاربران ارسال شود بفرست.\n\n"
+            "برای لغو، دستور /cancel را ارسال کن."
+        )
+
+    elif data == "admin:logout":
+        authenticated_admins.discard(user_id)
+        admin_states.pop(user_id, None)
+
+        await callback.message.answer(
+            "🚪 با موفقیت از پنل مدیریت خارج شدی.",
+            reply_markup=main_keyboard(user_id)
+        )
+
+
+# ============ ADMIN TEXT HANDLER ============
+
+@dp.message(F.text)
+async def text_handler(message: Message):
+    user_id = message.from_user.id
+    text = (message.text or "").strip()
+
+    add_user(user_id)
+
+    state = admin_states.get(user_id)
+
+    # لغو عملیات مدیر
+    if text == "/cancel" and is_admin(user_id):
+        admin_states.pop(user_id, None)
+        pending_broadcast.pop(user_id, None)
+
+        if user_id in authenticated_admins:
+            await show_admin_panel(message)
+        else:
+            await message.answer("عملیات لغو شد.")
+
+        return
+
+    # دریافت رمز
+    if state == "password" and is_admin(user_id):
+
+        if not ADMIN_PASSWORD:
+            admin_states.pop(user_id, None)
+            await message.answer(
+                "❌ رمز مدیریت در تنظیمات سرور تعریف نشده است."
+            )
+            return
+
+        if hmac.compare_digest(text, ADMIN_PASSWORD):
+            authenticated_admins.add(user_id)
+            admin_states.pop(user_id, None)
+
+            await message.answer("✅ رمز صحیح است.")
+            await show_admin_panel(message)
+
+        else:
+            await message.answer(
+                "❌ رمز اشتباه است. دوباره تلاش کن."
+            )
+
+        return
+
+    # دریافت متن پیام همگانی
+    if state == "broadcast" and is_admin(user_id):
+        if user_id not in authenticated_admins:
+            admin_states.pop(user_id, None)
+            return
+
+        pending_broadcast[user_id] = text
+        admin_states.pop(user_id, None)
+
+        await message.answer(
+            "📢 <b>پیش‌نمایش پیام همگانی</b>\n\n"
+            f"{text}\n\n"
+            "آیا ارسال این پیام به تمام کاربران ثبت‌شده تأیید می‌شود؟",
+            reply_markup=confirm_keyboard()
+        )
+
+        return
+
+    # دریافت لینک اینستاگرام
+    if not valid_instagram_url(text):
+        if "instagram.com/" in text:
+            await message.answer("❌ لینک اینستاگرام معتبر نیست.")
+        return
+
+    await instagram_download(message, text)
+
+
+# ============ BROADCAST ============
+
+@dp.callback_query(F.data.startswith("broadcast:"))
+async def broadcast_handler(callback):
+    user_id = callback.from_user.id
+
+    if not is_admin(user_id) or user_id not in authenticated_admins:
+        await callback.answer("⛔ دسترسی غیرمجاز", show_alert=True)
+        return
+
+    await callback.answer()
+
+    if callback.data == "broadcast:no":
+        pending_broadcast.pop(user_id, None)
+
+        await callback.message.answer(
+            "❌ ارسال پیام همگانی لغو شد.",
+            reply_markup=admin_keyboard()
+        )
+        return
+
+    if callback.data != "broadcast:yes":
+        return
+
+    text = pending_broadcast.pop(user_id, None)
+
+    if not text:
+        await callback.message.answer("پیامی برای ارسال وجود ندارد.")
+        return
+
+    users = get_all_users()
+
+    success = 0
+    failed = 0
+
+    status = await callback.message.answer(
+        f"⏳ ارسال پیام به {len(users)} کاربر شروع شد..."
+    )
+
+    for target_id in users:
+        try:
+            await bot.send_message(
+                chat_id=target_id,
+                text=text
+            )
+            success += 1
+
+        except Exception:
+            failed += 1
+            logging.exception(
+                "Broadcast failed for user %s",
+                target_id
+            )
+
+        await asyncio.sleep(0.05)
+
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+    await callback.message.answer(
+        "✅ <b>گزارش پیام همگانی</b>\n\n"
+        f"👥 کل کاربران: {len(users)}\n"
+        f"✅ ارسال موفق: {success}\n"
+        f"❌ ارسال ناموفق: {failed}",
+        reply_markup=admin_keyboard()
     )
 
 
@@ -193,22 +536,11 @@ def valid_instagram_url(url):
     )
 
 
-@dp.message(F.text)
-async def instagram_download(message: Message):
-
-    url = (message.text or "").strip()
-
-    if not valid_instagram_url(url):
-        return
-
+async def instagram_download(message, url):
     user_id = message.from_user.id
-    add_user(user_id)
 
     folder = Path(tempfile.mkdtemp())
-
-    status = await message.answer(
-        "⏳ در حال دریافت ویدیو..."
-    )
+    status = await message.answer("⏳ در حال دریافت ویدیو...")
 
     try:
         process = await asyncio.create_subprocess_exec(
@@ -226,16 +558,14 @@ async def instagram_download(message: Message):
             stderr=asyncio.subprocess.PIPE
         )
 
-        stdout, stderr = await process.communicate()
+        _, error = await process.communicate()
 
         if process.returncode != 0:
-            raise RuntimeError(
-                "دریافت ویدیو ممکن نشد. ممکن است لینک خصوصی یا محدود باشد."
-            )
+            raise RuntimeError("دریافت ویدیو ممکن نشد.")
 
         files = [
             p for p in folder.iterdir()
-            if p.is_file() and p.suffix.lower() in
+            if p.suffix.lower() in
             (".mp4", ".mkv", ".webm", ".mov")
         ]
 
@@ -271,16 +601,12 @@ async def instagram_download(message: Message):
 # ============ VIDEO CONVERTER ============
 
 async def convert_video(message, file_id, suffix):
-
     user_id = message.from_user.id
+
     add_user(user_id)
 
     folder = Path(tempfile.mkdtemp())
-
-    status = await message.answer(
-        "⏳ در حال تبدیل فیلم به ویدیو مسیج...\n"
-        "لطفاً کمی صبر کن."
-    )
+    status = await message.answer("⏳ در حال تبدیل ویدیو...")
 
     try:
         file_info = await bot.get_file(file_id=file_id)
@@ -294,52 +620,38 @@ async def convert_video(message, file_id, suffix):
         )
 
         if source.stat().st_size > MAX_SIZE:
-            raise RuntimeError(
-                "حجم فیلم بیشتر از ۴۵ مگابایت است."
-            )
+            raise RuntimeError("حجم فیلم بیشتر از ۴۵ مگابایت است.")
 
         process = await asyncio.create_subprocess_exec(
             FFMPEG,
             "-y",
             "-i", str(source),
-
             "-t", "60",
-
             "-map", "0:v:0",
             "-map", "0:a:0?",
-
             "-vf",
             "scale=480:480:force_original_aspect_ratio=increase,"
             "crop=480:480,fps=30",
-
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "25",
             "-pix_fmt", "yuv420p",
-
             "-c:a", "aac",
             "-b:a", "96k",
             "-ac", "2",
-
             "-movflags", "+faststart",
-
             str(output),
-
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
 
-        stdout, stderr = await process.communicate()
+        _, error = await process.communicate()
 
         if process.returncode != 0 or not output.exists():
-            raise RuntimeError(
-                "تبدیل فیلم ناموفق بود."
-            )
+            raise RuntimeError("تبدیل ویدیو ناموفق بود.")
 
         if output.stat().st_size > MAX_SIZE:
-            raise RuntimeError(
-                "حجم ویدیو مسیج خروجی بیشتر از حد مجاز است."
-            )
+            raise RuntimeError("حجم خروجی بیشتر از حد مجاز است.")
 
         await bot.send_video_note(
             chat_id=message.chat.id,
@@ -349,8 +661,8 @@ async def convert_video(message, file_id, suffix):
         update_count(user_id, "conversions")
 
         await message.answer(
-            "✅ ویدیو مسیج با موفقیت آماده شد.",
-            reply_markup=main_keyboard()
+            "✅ ویدیو مسیج آماده شد.",
+            reply_markup=main_keyboard(user_id)
         )
 
     except Exception as e:
@@ -366,25 +678,25 @@ async def convert_video(message, file_id, suffix):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-# ============ VIDEO HANDLER ============
+# ============ VIDEO HANDLERS ============
 
 @dp.message(F.video)
 async def video_handler(message: Message):
+    video = message.video
 
-    if message.video.file_size and message.video.file_size > MAX_SIZE:
+    if video.file_size and video.file_size > MAX_SIZE:
         await message.answer("❌ حجم فیلم بیشتر از ۴۵ مگابایت است.")
         return
 
     await convert_video(
         message,
-        message.video.file_id,
+        video.file_id,
         ".mp4"
     )
 
 
 @dp.message(F.document)
 async def document_handler(message: Message):
-
     doc = message.document
 
     if not doc:
@@ -405,51 +717,21 @@ async def document_handler(message: Message):
         await message.answer("❌ حجم فایل بیشتر از ۴۵ مگابایت است.")
         return
 
-    suffix = Path(filename).suffix or ".mp4"
-
     await convert_video(
         message,
         doc.file_id,
-        suffix
-    )
-
-
-# ============ ADMIN ============
-
-@dp.message(Command("stats"))
-async def stats(message: Message):
-
-    if message.from_user.id != ADMIN_ID:
-        return
-
-    with sqlite3.connect(DB_PATH) as db:
-
-        users = db.execute(
-            "SELECT COUNT(*) FROM users"
-        ).fetchone()[0]
-
-        downloads = db.execute(
-            "SELECT SUM(downloads) FROM users"
-        ).fetchone()[0] or 0
-
-        conversions = db.execute(
-            "SELECT SUM(conversions) FROM users"
-        ).fetchone()[0] or 0
-
-    await message.answer(
-        "📊 <b>آمار ربات</b>\n\n"
-        f"👥 تعداد کاربران: {users}\n"
-        f"📥 تعداد دانلودها: {downloads}\n"
-        f"🎥 تعداد تبدیل‌ها: {conversions}"
+        Path(filename).suffix or ".mp4"
     )
 
 
 # ============ RUN ============
 
 async def main():
-
     if not TOKEN or TOKEN == "YOUR_BOT_TOKEN":
-        raise RuntimeError("توکن ربات را تنظیم کن.")
+        raise RuntimeError("BOT_TOKEN را تنظیم کن.")
+
+    if not ADMIN_PASSWORD:
+        raise RuntimeError("ADMIN_PASSWORD را تنظیم کن.")
 
     init_db()
 
