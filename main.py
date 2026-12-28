@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 import imageio_ffmpeg
 from aiosplus import Bot, Dispatcher, F
@@ -12,10 +14,12 @@ from aiosplus.types import InputFile, Message
 from aiosplus.filters import CommandStart, Command
 from aiosplus.utils import InlineKeyboardBuilder
 
-# ------------ CONFIG ------------
+
+# ============ CONFIG ============
 
 TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
 ADMIN_ID = 71638002
+SUPPORT_USERNAME = "@SaviLone_coder"
 
 DB_PATH = "users.db"
 MAX_SIZE = 45 * 1024 * 1024
@@ -28,16 +32,16 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 
-# ------------ DATABASE ------------
+# ============ DATABASE ============
 
 def init_db():
     with sqlite3.connect(DB_PATH) as db:
         db.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            user_id INTEGER PRIMARY KEY,
-            downloads INTEGER DEFAULT 0,
-            conversions INTEGER DEFAULT 0
-        )
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                downloads INTEGER DEFAULT 0,
+                conversions INTEGER DEFAULT 0
+            )
         """)
         db.commit()
 
@@ -63,7 +67,7 @@ def update_count(user_id, column):
         db.commit()
 
 
-# ------------ KEYBOARD ------------
+# ============ KEYBOARD ============
 
 def main_keyboard():
     kb = InlineKeyboardBuilder()
@@ -79,15 +83,21 @@ def main_keyboard():
     )
 
     kb.button(
-        text="📚 راهنما",
+        text="📞 پشتیبانی و سازنده ربات",
+        callback_data="support"
+    )
+
+    kb.button(
+        text="📚 راهنمای استفاده",
         callback_data="help"
     )
 
     kb.adjust(1)
+
     return kb.as_markup()
 
 
-# ------------ WELCOME ------------
+# ============ WELCOME ============
 
 WELCOME = """
 🤖 <b>به ربات دانلود و تبدیل ویدیو خوش آمدید!</b>
@@ -100,13 +110,13 @@ WELCOME = """
 
 🎥 فیلم‌های خودت را به ویدیو مسیج گرد تبدیل کنی.
 
-⚡ سریع و آسان از امکانات ربات استفاده کنی.
+📞 با پشتیبانی و سازنده ربات ارتباط بگیری.
 
 👇 یکی از گزینه‌های زیر را انتخاب کن.
 """
 
 
-# ------------ START ------------
+# ============ START ============
 
 @dp.message(CommandStart())
 async def start(message: Message):
@@ -118,24 +128,13 @@ async def start(message: Message):
     )
 
 
-# ------------ HELP ------------
-
-@dp.message(Command("help"))
-async def help_command(message: Message):
-    await message.answer(
-        "📚 راهنمای ربات\n\n"
-        "برای دانلود، لینک پست یا ریلز عمومی را بفرست.\n"
-        "برای تبدیل، فیلم خودت را ارسال کن."
-    )
-
-
-# ------------ CALLBACKS ------------
+# ============ CALLBACKS ============
 
 @dp.callback_query(F.data == "instagram")
 async def instagram_button(callback):
     await callback.answer()
     await callback.message.answer(
-        "📥 لینک پست یا ریلز اینستاگرام را ارسال کن."
+        "📥 لطفاً لینک پست یا ریلز عمومی اینستاگرام را ارسال کن."
     )
 
 
@@ -143,31 +142,63 @@ async def instagram_button(callback):
 async def convert_button(callback):
     await callback.answer()
     await callback.message.answer(
-        "🎥 حالا فیلم خودت را ارسال کن."
+        "🎥 لطفاً فیلم موردنظرت را ارسال کن.\n\n"
+        "🔊 صدای فیلم نیز در صورت وجود حفظ خواهد شد."
+    )
+
+
+@dp.callback_query(F.data == "support")
+async def support_button(callback):
+    await callback.answer()
+
+    await callback.message.answer(
+        "📞 پشتیبانی و سازنده ربات\n\n"
+        "برای ارتباط با ما از آیدی زیر استفاده کن:\n\n"
+        f"{SUPPORT_USERNAME}\n\n"
+        "❤️ ممنون از همراهی شما"
     )
 
 
 @dp.callback_query(F.data == "help")
 async def help_button(callback):
     await callback.answer()
+
     await callback.message.answer(
-        "📚 راهنما:\n"
-        "لینک عمومی اینستاگرام را برای دانلود بفرست.\n"
-        "یا یک ویدیو برای تبدیل ارسال کن."
+        "📚 راهنمای ربات\n\n"
+        "📥 دانلود اینستاگرام:\n"
+        "لینک پست یا ریلز عمومی را ارسال کن.\n\n"
+        "🎥 تبدیل ویدیو:\n"
+        "یک فیلم برای ربات بفرست تا به ویدیو مسیج تبدیل شود.\n\n"
+        "📞 پشتیبانی:\n"
+        "از گزینه پشتیبانی استفاده کن."
     )
 
 
-# ------------ INSTAGRAM ------------
+# ============ INSTAGRAM ============
+
+def valid_instagram_url(url):
+    pattern = (
+        r"^https?://(?:www\.)?instagram\.com/"
+        r"(?:reel|reels|p|tv)/[A-Za-z0-9_-]+/?(?:\?.*)?$"
+    )
+
+    if not re.match(pattern, url, re.IGNORECASE):
+        return False
+
+    host = urlparse(url).hostname or ""
+
+    return host.lower() in (
+        "instagram.com",
+        "www.instagram.com"
+    )
+
 
 @dp.message(F.text)
 async def instagram_download(message: Message):
+
     url = (message.text or "").strip()
 
-    if "instagram.com/" not in url:
-        return
-
-    if not any(x in url for x in ("/reel/", "/reels/", "/p/", "/tv/")):
-        await message.answer("❌ لینک اینستاگرام معتبر نیست.")
+    if not valid_instagram_url(url):
         return
 
     user_id = message.from_user.id
@@ -175,35 +206,46 @@ async def instagram_download(message: Message):
 
     folder = Path(tempfile.mkdtemp())
 
-    status = await message.answer("⏳ در حال دریافت ویدیو...")
+    status = await message.answer(
+        "⏳ در حال دریافت ویدیو..."
+    )
 
     try:
         process = await asyncio.create_subprocess_exec(
             "yt-dlp",
             "--no-playlist",
             "--no-warnings",
-            "-f", "best[ext=mp4]/best",
+            "--socket-timeout", "20",
+            "--retries", "1",
             "--max-filesize", "45M",
+            "-f", "best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
             "-o", str(folder / "video.%(ext)s"),
             url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
 
-        _, error = await process.communicate()
+        stdout, stderr = await process.communicate()
 
         if process.returncode != 0:
-            raise RuntimeError("دریافت ویدیو ممکن نشد.")
+            raise RuntimeError(
+                "دریافت ویدیو ممکن نشد. ممکن است لینک خصوصی یا محدود باشد."
+            )
 
-        files = list(folder.glob("video.*"))
+        files = [
+            p for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() in
+            (".mp4", ".mkv", ".webm", ".mov")
+        ]
 
         if not files:
             raise RuntimeError("فایل ویدیو پیدا نشد.")
 
-        video = files[0]
+        video = max(files, key=lambda p: p.stat().st_size)
 
         if video.stat().st_size > MAX_SIZE:
-            raise RuntimeError("حجم ویدیو بیش از حد مجاز است.")
+            raise RuntimeError("حجم ویدیو بیشتر از حد مجاز است.")
 
         await bot.send_video(
             chat_id=message.chat.id,
@@ -213,11 +255,9 @@ async def instagram_download(message: Message):
 
         update_count(user_id, "downloads")
 
-    except Exception:
+    except Exception as e:
         logging.exception("Instagram error")
-        await message.answer(
-            "❌ دریافت ویدیو ناموفق بود. ممکن است لینک خصوصی یا محدود باشد."
-        )
+        await message.answer(f"❌ {e}")
 
     finally:
         try:
@@ -228,14 +268,19 @@ async def instagram_download(message: Message):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-# ------------ VIDEO CONVERTER ------------
+# ============ VIDEO CONVERTER ============
 
 async def convert_video(message, file_id, suffix):
+
     user_id = message.from_user.id
     add_user(user_id)
 
     folder = Path(tempfile.mkdtemp())
-    status = await message.answer("⏳ در حال تبدیل ویدیو...")
+
+    status = await message.answer(
+        "⏳ در حال تبدیل فیلم به ویدیو مسیج...\n"
+        "لطفاً کمی صبر کن."
+    )
 
     try:
         file_info = await bot.get_file(file_id=file_id)
@@ -249,31 +294,52 @@ async def convert_video(message, file_id, suffix):
         )
 
         if source.stat().st_size > MAX_SIZE:
-            raise RuntimeError("حجم فایل بیشتر از ۴۵ مگابایت است.")
+            raise RuntimeError(
+                "حجم فیلم بیشتر از ۴۵ مگابایت است."
+            )
 
         process = await asyncio.create_subprocess_exec(
             FFMPEG,
             "-y",
             "-i", str(source),
+
             "-t", "60",
+
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+
             "-vf",
             "scale=480:480:force_original_aspect_ratio=increase,"
             "crop=480:480,fps=30",
+
             "-c:v", "libx264",
             "-preset", "veryfast",
-            "-crf", "27",
+            "-crf", "25",
             "-pix_fmt", "yuv420p",
-            "-an",
+
+            "-c:a", "aac",
+            "-b:a", "96k",
+            "-ac", "2",
+
             "-movflags", "+faststart",
+
             str(output),
+
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
 
-        _, error = await process.communicate()
+        stdout, stderr = await process.communicate()
 
         if process.returncode != 0 or not output.exists():
-            raise RuntimeError("تبدیل ویدیو ناموفق بود.")
+            raise RuntimeError(
+                "تبدیل فیلم ناموفق بود."
+            )
+
+        if output.stat().st_size > MAX_SIZE:
+            raise RuntimeError(
+                "حجم ویدیو مسیج خروجی بیشتر از حد مجاز است."
+            )
 
         await bot.send_video_note(
             chat_id=message.chat.id,
@@ -283,7 +349,7 @@ async def convert_video(message, file_id, suffix):
         update_count(user_id, "conversions")
 
         await message.answer(
-            "✅ ویدیو مسیج آماده شد.",
+            "✅ ویدیو مسیج با موفقیت آماده شد.",
             reply_markup=main_keyboard()
         )
 
@@ -300,8 +366,15 @@ async def convert_video(message, file_id, suffix):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+# ============ VIDEO HANDLER ============
+
 @dp.message(F.video)
 async def video_handler(message: Message):
+
+    if message.video.file_size and message.video.file_size > MAX_SIZE:
+        await message.answer("❌ حجم فیلم بیشتر از ۴۵ مگابایت است.")
+        return
+
     await convert_video(
         message,
         message.video.file_id,
@@ -311,26 +384,46 @@ async def video_handler(message: Message):
 
 @dp.message(F.document)
 async def document_handler(message: Message):
+
     doc = message.document
 
+    if not doc:
+        return
+
     mime = getattr(doc, "mime_type", "") or ""
+    filename = getattr(doc, "file_name", "") or ""
 
-    if mime.startswith("video/"):
-        await convert_video(
-            message,
-            doc.file_id,
-            ".mp4"
+    if not (
+        mime.startswith("video/")
+        or filename.lower().endswith(
+            (".mp4", ".mov", ".mkv", ".webm")
         )
+    ):
+        return
+
+    if doc.file_size and doc.file_size > MAX_SIZE:
+        await message.answer("❌ حجم فایل بیشتر از ۴۵ مگابایت است.")
+        return
+
+    suffix = Path(filename).suffix or ".mp4"
+
+    await convert_video(
+        message,
+        doc.file_id,
+        suffix
+    )
 
 
-# ------------ ADMIN ------------
+# ============ ADMIN ============
 
 @dp.message(Command("stats"))
 async def stats(message: Message):
+
     if message.from_user.id != ADMIN_ID:
         return
 
     with sqlite3.connect(DB_PATH) as db:
+
         users = db.execute(
             "SELECT COUNT(*) FROM users"
         ).fetchone()[0]
@@ -344,19 +437,23 @@ async def stats(message: Message):
         ).fetchone()[0] or 0
 
     await message.answer(
-        f"📊 آمار ربات\n\n"
-        f"👥 کاربران: {users}\n"
-        f"📥 دانلودها: {downloads}\n"
-        f"🎥 تبدیل‌ها: {conversions}"
+        "📊 <b>آمار ربات</b>\n\n"
+        f"👥 تعداد کاربران: {users}\n"
+        f"📥 تعداد دانلودها: {downloads}\n"
+        f"🎥 تعداد تبدیل‌ها: {conversions}"
     )
 
 
-# ------------ RUN ------------
+# ============ RUN ============
 
 async def main():
+
+    if not TOKEN or TOKEN == "YOUR_BOT_TOKEN":
+        raise RuntimeError("توکن ربات را تنظیم کن.")
+
     init_db()
 
-    print("Bot is running...")
+    print("Soroush Plus Bot Started!")
 
     await dp.start_polling(
         bot,
